@@ -22,7 +22,10 @@ see `semver.org <http://semver.org/>`_
 unreleased
 ^^^^^^^^^^
 
-- *nothing yet*
+- Feature: ``JSONStorage`` now writes the database file atomically. It
+  writes the new contents to a temporary file next to the database and
+  replaces the database file in one step, so an interrupted write leaves
+  either the complete previous file or the complete new file.
 
 v4.8.2 (2024-10-12)
 ^^^^^^^^^^^^^^^^^^^
