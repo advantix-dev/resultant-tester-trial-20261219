@@ -6,6 +6,8 @@ implementations.
 import io
 import json
 import os
+import stat
+import tempfile
 import warnings
 from abc import ABC, abstractmethod
 from typing import Dict, Any, Optional
@@ -98,6 +100,8 @@ class JSONStorage(Storage):
 
         super().__init__()
 
+        self._path = os.fspath(path)
+        self._encoding = encoding
         self._mode = access_mode
         self.kwargs = kwargs
 
@@ -136,25 +140,74 @@ class JSONStorage(Storage):
             return json.load(self._handle)
 
     def write(self, data: Dict[str, Dict[str, Any]]):
-        # Move the cursor to the beginning of the file just in case
-        self._handle.seek(0)
+        # Refuse to write in a read-only access mode before touching any file
+        if not any(character in self._mode for character in ('+', 'w', 'a')):
+            raise IOError('Cannot write to the database. Access mode is "{0}"'.format(self._mode))
 
         # Serialize the database state using the user-provided arguments
         serialized = json.dumps(data, **self.kwargs)
 
-        # Write the serialized data to the file
+        # Write the new contents to a temporary file next to the database
+        # file, so it lives on the same file system and can replace the
+        # database file in a single step. Until that replacement happens,
+        # the database file keeps its complete previous contents.
+        directory = os.path.dirname(os.path.abspath(self._path))
+        fd, temp_path = tempfile.mkstemp(
+            dir=directory,
+            prefix='.' + os.path.basename(self._path) + '.',
+            suffix='.tmp',
+        )
+
         try:
-            self._handle.write(serialized)
-        except io.UnsupportedOperation:
-            raise IOError('Cannot write to the database. Access mode is "{0}"'.format(self._mode))
+            with io.open(fd, mode='w', encoding=self._encoding) as temp:
+                temp.write(serialized)
 
-        # Ensure the file has been written
-        self._handle.flush()
-        os.fsync(self._handle.fileno())
+                # Ensure the new contents are on disk before they replace
+                # the database file
+                temp.flush()
+                os.fsync(temp.fileno())
 
-        # Remove data that is behind the new cursor in case the file has
-        # gotten shorter
-        self._handle.truncate()
+            # Keep the database file's permissions
+            os.chmod(temp_path, stat.S_IMODE(os.stat(self._path).st_mode))
+
+            # Close the open handle first: Windows cannot replace a file
+            # that is still open
+            self._handle.close()
+
+            # Swap the new file in. The database file name now points at
+            # either the complete previous file or the complete new one.
+            os.replace(temp_path, self._path)
+        except BaseException:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+            raise
+        finally:
+            # Reopen the database file, whether the swap happened or not,
+            # so reads see its current contents
+            if self._handle.closed:
+                self._handle = open(self._path, mode=self._mode, encoding=self._encoding)
+
+        # Make the rename itself durable where the platform allows it
+        self._fsync_directory(directory)
+
+    @staticmethod
+    def _fsync_directory(directory: str) -> None:
+        if not hasattr(os, 'O_DIRECTORY'):
+            return
+
+        try:
+            dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError:
+            return
+
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+        finally:
+            os.close(dir_fd)
 
 
 class MemoryStorage(Storage):
